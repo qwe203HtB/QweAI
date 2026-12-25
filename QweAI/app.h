@@ -1,16 +1,42 @@
 #include "font.h"
+#include "idle.h"
 #include "roots.h"
 #include <string>
-#include <vector>
 using W = std::u32string;
 M5Canvas d(&M5.Display);
 Preferences p;
-enum Page { Home, Menu, Nets, Keys, Read, History, Info, Off };
+enum Page { Home, Menu, Nets, Keys, Read, History, Info };
 Page page = Home;
 int sel, row, col, layout, scroll, total, zone, light, head, netCount;
 bool fsReady, dirty = true;
-String ss, pw, network, entry, question, answer, weather, notice, city;
-uint32_t lastDraw, lastWeather;
+String ss, pw, network, entry, question, answer, notice;
+uint32_t lastDraw, lastActivity;
+uint16_t dimSeconds, offSeconds;
+idle::State screenState = idle::Bright;
+bool waitRelease = false, homeConnected = false;
+
+String durationLabel(unsigned seconds) {
+  if (!seconds)
+    return "выкл";
+  return seconds % 60 ? String(seconds) + " с" : String(seconds / 60) + " мин";
+}
+void screenMode(idle::State mode) {
+  if (mode == screenState)
+    return;
+  if (mode == idle::Sleeping) {
+    M5.Display.sleep();
+    Serial.println("Display sleep");
+  } else {
+    if (screenState == idle::Sleeping) {
+      M5.Display.wakeup();
+      delay(120);
+      dirty = true;
+    }
+    M5.Display.setBrightness(mode == idle::Dim ? light / 8 : light);
+    Serial.println(mode == idle::Dim ? "Display dim" : "Display awake");
+  }
+  screenState = mode;
+}
 const int bg = 0x0882, panel = 0x10e4, white = 0xe75f, yellow = 0xff46,
           cyan = 0x3e9b, green = 0x66af, gray = 0x8492;
 W decode(String s) {
@@ -265,31 +291,6 @@ bool api(String url, JsonDocument &out, String auth = "", String mime = "",
   err = result.c_str();
   return !result;
 }
-void updateWeather() {
-  lastWeather = millis();
-  JsonDocument j;
-  String loc = p.getString("coords", "55.75,37.62");
-  int n = loc.indexOf(',');
-  if (!api("https://api.open-meteo.com/v1/forecast?latitude=" +
-               loc.substring(0, n) + "&longitude=" + loc.substring(n + 1) +
-               "&current=temperature_2m,weather_code,relative_humidity_2m,wind_"
-               "speed_10m",
-           j)) {
-    weather = "";
-    return;
-  }
-  JsonObject c = j["current"];
-  int k = c["weather_code"];
-  weather = city + " " + String(c["temperature_2m"].as<float>(), 1) + "°C " +
-            (k == 0                            ? "ясно"
-             : k < 4                           ? "облачно"
-             : k < 50                          ? "туман"
-             : k >= 95                         ? "гроза"
-             : (k >= 71 && k <= 77) || k >= 85 ? "снег"
-                                               : "дождь");
-  weather += "\nВлажность " + String(c["relative_humidity_2m"].as<int>()) +
-             "%, ветер " + String(c["wind_speed_10m"].as<float>(), 1) + " км/ч";
-}
 String key() { return p.getString("giga", ""); }
 String auth() { return "Bearer " + key(); }
 String chatModel() { return "GigaChat-4-37B-A4B"; }
@@ -299,8 +300,7 @@ void ask() {
   String prompt = "Отвечай кратко на русском, числа цифрами. Задачи решай по "
                   "шагам. Без Markdown. Короткие формулы без пробелов, "
                   "используй LaTeX \\frac{a}{b}, \\sqrt{x}, ^2, ^3. Сегодня " +
-                  clockText("%d.%m.%Y") +
-                  ". Последняя погода Open-Meteo: " + weather;
+                  clockText("%d.%m.%Y");
   j["model"] = chatModel();
   j["max_tokens"] = 900;
   auto m = j["messages"].to<JsonArray>();
@@ -406,7 +406,18 @@ void voice() {
   j.clear();
   ask();
 }
-const int items = 9;
+enum MenuItem {
+  Networks,
+  Entries,
+  Brightness,
+  DimDelay,
+  SleepDelay,
+  TimeZone,
+  CheckAPI,
+  EraseHistory,
+  BackHome,
+  items
+};
 String keys[] = {
     "qwertyuiopasdfghjkl;zxcvbnm,./", "QWERTYUIOPASDFGHJKL:ZXCVBNM<>?",
     "1234567890!@#$%^&*()-_=+[]{} |", "~`'\",./?\\:;<>!@#$%^&*()[]{}_-+"};
@@ -418,34 +429,39 @@ String item(int i) {
     File f = LittleFS.open(path(i));
     return f ? f.readStringUntil('\n') : "";
   }
-  String lines[] = {"Wi-Fi   /   " + ss,
-                    "История ответов",
-                    "Пример с формулой",
-                    "Яркость   " + String(light),
-                    "Часовой пояс   UTC " + String(zone),
-                    "Погода   " + city,
-                    "Проверка связи",
-                    "Стереть историю: A 1,5с",
-                    "Назад"};
-  return lines[i];
+  switch (i) {
+  case Networks:
+    return "Wi-Fi   /   " + ss;
+  case Entries:
+    return "История ответов";
+  case Brightness:
+    return "Яркость   " + String(light);
+  case DimDelay:
+    return "Затемнение   " + durationLabel(dimSeconds);
+  case SleepDelay:
+    return "Экран гаснет   " + durationLabel(offSeconds);
+  case TimeZone:
+    return "Часовой пояс   UTC " + String(zone);
+  case CheckAPI:
+    return "Проверка связи";
+  case EraseHistory:
+    return "Стереть историю: A 1,5с";
+  default:
+    return "Назад";
+  }
 }
 int count() { return page == Menu ? items : page == Nets ? netCount : 10; }
 void drawUI() {
-  if (page == Off)
-    return;
   if (page == Home) {
+    homeConnected = online();
     frame(online() ? String("Готов  -  ") + provider() : "Нет сети  /  B Wi-Fi",
           "A речь   B настройки", online() ? green : yellow);
     txt(5, 20, "QweAI", yellow, 5, bg, 2);
     txt(84, 26, clockText("%d.%m"), yellow);
     txt(165, 20, clockText("%H:%M"), white, 5, bg, 2);
-    txt(5, 49, "Держи A и говори", yellow);
-    txt(5, 65, "B меню    PWR история", white);
-    txt(5, 85,
-        weather.length() ? weather.substring(0, weather.indexOf('\n'))
-                         : city + "  /  Погода",
-        green);
-    txt(5, 101,
+    txt(5, 54, "Держи A и говори", yellow);
+    txt(5, 74, "B меню    PWR история", white);
+    txt(5, 96,
         online()      ? "Сеть: " + WiFi.SSID()
         : ss.length() ? "Подключение: " + ss
                       : "B > Wi-Fi > выбери сеть",
@@ -476,7 +492,7 @@ void drawUI() {
     txt(5, 52,
         "Батарея " + String(M5.Power.getBatteryLevel()) + "%   RAM " +
             ESP.getFreeHeap() / 1024 + "K");
-    txt(5, 68, "QweAI 1.2   RU   " + clockText("%H:%M"));
+    txt(5, 68, "QweAI 1.4   RU   " + clockText("%H:%M"));
     txt(5, 85, notice, green);
   } else {
     frame(page == Menu   ? "Настройки"
@@ -516,7 +532,6 @@ void connectWifi(String name, String pass) {
     pw = pass;
     p.putString("ssid", ss);
     p.putString("pass", pw);
-    lastWeather = 0;
     go(Home);
   } else {
     WiFi.disconnect();
@@ -564,9 +579,9 @@ void selectItem() {
     return;
   }
   if (page == Info)
-    sel = 6;
+    sel = CheckAPI;
   switch (sel) {
-  case 0:
+  case Networks:
     status("Ищу сети...");
     WiFi.scanDelete();
     netCount = WiFi.scanNetworks();
@@ -577,31 +592,27 @@ void selectItem() {
       if (WiFi.SSID(i) == ss)
         sel = i;
     break;
-  case 1:
+  case Entries:
     go(History);
     break;
-  case 2:
-    question = "Пример: корни квадратного уравнения";
-    answer = "1. ax^2 + bx + c = 0, a ≠ 0\n2. Найдём D = b^2 - 4ac\n3. Если D "
-             "≥ 0, то\nx = \\frac{-b±\\sqrt{b^2-4ac}}{2a}\nЕсли D < 0, "
-             "действительных корней нет.";
-    go(Read);
-    break;
-  case 3:
+  case Brightness:
     light = light >= 240 ? 40 : light + 40;
     M5.Display.setBrightness(light);
     p.putInt("light", light);
     break;
-  case 4:
+  case DimDelay:
+    dimSeconds = idle::next(dimSeconds, offSeconds, true);
+    p.putUShort("dimSec", dimSeconds);
+    break;
+  case SleepDelay:
+    offSeconds = idle::next(offSeconds, dimSeconds, false);
+    p.putUShort("offSec", offSeconds);
+    break;
+  case TimeZone:
     zone = zone >= 14 ? -12 : zone + 1;
     p.putInt("zone", zone);
     break;
-  case 5:
-    status("Обновляю погоду");
-    updateWeather();
-    message(weather.length() ? weather : err);
-    break;
-  case 6: {
+  case CheckAPI: {
     status("Проверяю API");
     JsonDocument j;
     uint32_t t = millis();
@@ -615,7 +626,7 @@ void selectItem() {
     go(Info);
     break;
   }
-  case 7:
+  case EraseHistory:
     if (!M5.BtnA.pressedFor(1500))
       return;
     for (int i = 0; i < 10; i++)
@@ -637,13 +648,19 @@ void setup() {
   d.setPsram(true);
   d.createSprite(240, 135);
   p.begin("qweai", false);
+  dimSeconds = p.getUShort("dimSec", 15);
+  offSeconds = p.getUShort("offSec", 45);
+  if (!idle::valid(dimSeconds) || !idle::valid(offSeconds) ||
+      (offSeconds && dimSeconds >= offSeconds)) {
+    dimSeconds = 15;
+    offSeconds = 45;
+  }
   light = p.getInt("light", 160);
   M5.Display.setBrightness(light);
   zone = p.getInt("zone", 3);
   head = p.getInt("head", 0);
   ss = p.getString("ssid", "");
   pw = p.getString("pass", "");
-  city = p.getString("city", "Москва");
   status("QweAI", "Запуск...");
   fsReady = LittleFS.begin(true);
   WiFi.persistent(false);
@@ -653,6 +670,7 @@ void setup() {
     WiFi.begin(ss.c_str(), pw.c_str());
   configTime(0, 0, "pool.ntp.org", "time.google.com");
   go(Home);
+  lastActivity = millis();
   Serial.printf("Provider %s configured=%d\n", provider().c_str(),
                 key().length() > 0);
   Serial.printf("QweAI ready display=%dx%d psram=%u fsReady=%d mic=%d\n",
@@ -673,9 +691,6 @@ void loop() {
           return;
         }
       }
-      for (auto k : {"coords", "city"})
-        if (j[k].is<const char *>())
-          p.putString(k, j[k].as<String>());
       Serial.println("QWE_SAVED");
       delay(150);
       ESP.restart();
@@ -683,16 +698,32 @@ void loop() {
   }
   bool b = M5.BtnB.wasReleased(), a = M5.BtnA.wasReleased(),
        back = M5.BtnPWR.wasPressed();
+  bool held =
+      M5.BtnA.isPressed() || M5.BtnB.isPressed() || M5.BtnPWR.isPressed();
+  bool input = held || a || b || M5.BtnPWR.wasReleased();
+  if (input)
+    lastActivity = millis();
+  if (screenState == idle::Sleeping) {
+    if (!input) {
+      delay(25);
+      return;
+    }
+    screenMode(idle::Bright);
+    waitRelease = true;
+    drawUI();
+  }
+  if (waitRelease) {
+    waitRelease = held;
+    delay(10);
+    return;
+  }
+  if (input)
+    screenMode(idle::Bright);
   if (b || a || back)
     dirty = true;
-  if (page == Off) {
-    if (b || back) {
-      M5.Display.setBrightness(light);
-      go(Home);
-    }
-  } else if (b && M5.BtnB.wasReleaseFor(3000)) {
-    M5.Display.setBrightness(0);
-    go(Off);
+  if (b && M5.BtnB.wasReleaseFor(3000)) {
+    screenMode(idle::Sleeping);
+    return;
   } else if (page == Keys && back) {
     row = (row + 1) % 4;
     col = 0;
@@ -717,14 +748,17 @@ void loop() {
       col = (col + 1) % (row == 3 ? 5 : 10);
     else if (page != Info)
       sel = (sel + 1) % count();
-  } else if (a || (page == Menu && sel == 7 && M5.BtnA.pressedFor(1500)))
+  } else if (a ||
+             (page == Menu && sel == EraseHistory && M5.BtnA.pressedFor(1500)))
     selectItem();
-  if (dirty || (page == Home && millis() - lastDraw > 2000))
+  // Start a full reading interval after any blocking action finishes.
+  if (input)
+    lastActivity = millis();
+  screenMode(idle::target(millis() - lastActivity, dimSeconds, offSeconds));
+  if (screenState == idle::Sleeping)
+    return;
+  if (dirty || (page == Home &&
+                (homeConnected != online() || millis() - lastDraw >= 5000)))
     drawUI();
-  if (page == Home && online() && time(nullptr) > 1700000000 &&
-      (!lastWeather || millis() - lastWeather > 1800000)) {
-    updateWeather();
-    dirty = true;
-  }
-  delay(8);
+  delay(screenState == idle::Dim ? 18 : 10);
 }
