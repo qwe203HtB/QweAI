@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>QweAI · Установка по USB</title>
+<link rel="stylesheet" href="docs/ui.css">
+<script type="module" src="docs/installer.js"></script>
+</head>
+<body>
+<main>
+<header><b>Qwe<span>AI</span></b><a href="https://github.com/qwe203HtB/QweAI" target="_blank" rel="noopener">GitHub ↗</a></header>
+<section class="hero">
+<div><small>M5StickC Plus2 &nbsp; / &nbsp; v1.4</small>
+<h1>Настройте стик<br>из браузера</h1>
+<p>Подключите стик USB-кабелем с передачей данных. Закройте монитор порта и другие программы, которые используют стик.</p></div>
+<div class="art" aria-hidden="true"><div class="stick"><div class="lcd"><strong>● &nbsp;GigaChat</strong><div id="wave"></div>QweAI</div><b>M5</b></div></div>
+</section>
+<div id="support" hidden>Нужен Chrome или Edge на компьютере с поддержкой Web Serial. Откройте страницу в отдельной вкладке по HTTPS.</div>
+<noscript>Включите JavaScript для подключения к USB.</noscript>
+<section class="cards">
+<article>
+<small>01 &nbsp; / &nbsp; УСТАНОВКА</small>
+<h2>Прошивка QweAI</h2>
+<p>Только для M5StickC Plus2. Запись заменит текущую прошивку. Сохраните важные данные заранее.</p>
+<div class="space"><label><input id="agree" type="checkbox">Я готов заменить прошивку на стике</label></div>
+<button id="flash" disabled>Выбрать порт и прошить</button>
+</article>
+<article>
+<small>02 &nbsp; / &nbsp; НАСТРОЙКА</small>
+<h2>Ключ GigaChat</h2>
+<p>Если QweAI уже установлена, начните здесь. <a href="https://aistudio.giga.chat/api-keys" target="_blank" rel="noopener">Получите ключ в AI Studio ↗</a></p>
+<div class="space"><input type="password" id="secret" aria-label="API-ключ AI Studio" autocomplete="off" placeholder="Вставьте API-ключ" maxlength="512" spellcheck="false"></div>
+<button id="save" disabled>Выбрать порт и записать ключ</button>
+</article>
+</section>
+<div class="status"><div role="status" id="message">Выберите USB Single Serial в окне браузера для нужного действия.</div><progress id="progress" max="100" value="0" hidden></progress></div>
+<details><summary>Как получить ключ и задать вопрос?</summary><p>Войдите через Сбер ID в AI Studio. Откройте «Инструменты → API-ключ», нажмите «Создать ключ», задайте имя и скопируйте ключ. Вставьте его в поле выше и выберите порт стика. После перезапуска на стике нажмите B → Wi-Fi → A. Выберите сеть 2,4 ГГц. На клавиатуре B меняет столбец, PWR — строку, A вводит символ. Подтвердите OK. Когда появится время, удерживайте A, говорите и отпустите.</p></details>
+<details><summary>Не видно порта или запись прервалась?</summary><p>Используйте настольный Chrome или Edge, проверьте кабель и права доступа к порту. Закройте другие программы для работы с USB, переподключите стик и повторите операцию. Если прошивка прервалась, запишите её заново. Не отключайте кабель во время записи.</p></details>
+<details><summary>Где хранится ключ?</summary><p>Страница передаёт ключ напрямую по USB. Ключ хранится на стике без шифрования. Устройство использует его для запросов к AI Studio. Не передавайте настроенный стик посторонним.</p></details>
+<footer><a href="https://github.com/qwe203HtB/QweAI/releases/tag/v1.4">Скачать .bin ↗</a><a href="https://github.com/qwe203HtB/QweAI#readme">Инструкция ↗</a><a href="docs/third-party.txt">Лицензии библиотек</a></footer>
+</main></body></html>

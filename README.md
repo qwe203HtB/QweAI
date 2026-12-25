@@ -1,3 +1,5 @@
+[**Установить QweAI и записать ключ из браузера →**](https://qwe203htb.github.io/QweAI/) · Chrome или Edge на компьютере, без Python. Если прошивка уже установлена, перейдите сразу к шагу 02 на странице.
+
 ![QweAI 1.4 — голосовой помощник на GigaChat для M5StickC Plus2](docs/qweai.png)
 
 <p align="center">
