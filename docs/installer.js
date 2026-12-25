@@ -28,7 +28,7 @@ async function install(port){
   const bytes=await image();
   const {Transport,ESPLoader}=await import('./esp.js');
   const transport=new Transport(port);
-  const loader=new ESPLoader({transport,baudrate:460800,terminal:{clean(){},write(){},writeLine(){}}});
+  const loader=new ESPLoader({transport,baudrate:115200,terminal:{clean(){},write(){},writeLine(){}}});
   let connected=false;
   try{
     status('Подключаюсь к загрузчику ESP32…');
