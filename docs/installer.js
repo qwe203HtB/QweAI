@@ -19,12 +19,12 @@ async function image(){
   const bytes=new Uint8Array(await response.arrayBuffer());
   const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));
   const hex=Array.from(digest,x=>x.toString(16).padStart(2,'0')).join('');
-  if(hex!=='243e746f249680246f31c463d18d257111fc867254bf66726a1077fa595a5a87')
+  if(hex!=='d76bb7e989c643e677642c94a939884bad98e8e77375467b4c7fa5be5979eefe')
     throw new Notice('Контрольная сумма прошивки не совпала. Обновите страницу. Запись отменена.');
   return bytes;
 }
 async function install(port){
-  status('Проверяю образ QweAI 1.4…');
+  status('Проверяю образ QweAI 1.6…');
   const bytes=await image();
   const {Transport,ESPLoader}=await import('./esp.js');
   const transport=new Transport(port);
@@ -51,7 +51,7 @@ async function install(port){
     await loader.after('hard_reset');
     connected=false;
     progress.value=100;
-    status('QweAI 1.4 записана. Дождитесь главного экрана и перейдите к настройке ключа.');
+    status('QweAI 1.6 записана. Дождитесь главного экрана и перейдите к настройке ключа.');
   }finally{
     if(connected)await loader.after('hard_reset').catch(()=>{});
     await transport.disconnect().catch(()=>{});

@@ -1,3 +1,5 @@
+#include "audio.h"
+#include "events.h"
 #include "font.h"
 #include "idle.h"
 #include "roots.h"
@@ -15,6 +17,23 @@ uint16_t dimSeconds, offSeconds;
 idle::State screenState = idle::Bright;
 bool waitRelease = false, homeConnected = false;
 
+// Only switch at safe boundaries, never while I2S or TLS is active.
+struct FastCpu {
+  uint32_t previous = getCpuFrequencyMhz();
+  FastCpu() {
+    if (previous != 240)
+      setCpuFrequencyMhz(240);
+  }
+  ~FastCpu() {
+    Serial.flush();
+    if (previous != 240)
+      setCpuFrequencyMhz(previous);
+  }
+};
+struct RadioBurst {
+  RadioBurst() { WiFi.setSleep(false); }
+  ~RadioBurst() { WiFi.setSleep(WIFI_PS_MIN_MODEM); }
+};
 String durationLabel(unsigned seconds) {
   if (!seconds)
     return "выкл";
@@ -25,7 +44,8 @@ void screenMode(idle::State mode) {
     return;
   if (mode == idle::Sleeping) {
     M5.Display.sleep();
-    Serial.println("Display sleep");
+    Serial.printf("Display sleep, CPU %u MHz, WiFi PS %d\n",
+                  getCpuFrequencyMhz(), int(WiFi.getSleep()));
   } else {
     if (screenState == idle::Sleeping) {
       M5.Display.wakeup();
@@ -39,7 +59,7 @@ void screenMode(idle::State mode) {
 }
 const int bg = 0x0882, panel = 0x10e4, white = 0xe75f, yellow = 0xff46,
           cyan = 0x3e9b, green = 0x66af, gray = 0x8492;
-W decode(String s) {
+W decode(const String &s) {
   W r;
   unsigned v = 0;
   int left = 0;
@@ -170,7 +190,7 @@ void renderText() {
     a.replace(t[0], t[1]);
   W w = decode(a);
   int x = 4, y = 49 - scroll;
-  auto draw = [&](W s, int xx, int yy, bool paint) {
+  auto draw = [&](const W &s, int xx, int yy, bool paint) {
     int start = xx;
     bool root = false;
     int rx = 0;
@@ -198,7 +218,7 @@ void renderText() {
       }
       if (s[j] == '{')
         continue;
-      if (paint)
+      if (paint && yy > 34 && yy < 123)
         glyph(xx, yy - (sup ? 4 : 0), s[j], white, bg);
       xx += 7;
     }
@@ -263,29 +283,147 @@ void renderText() {
   }
 }
 String err;
-bool api(String url, JsonDocument &out, String auth = "", String mime = "",
-         uint8_t *body = nullptr, size_t len = 0) {
+uint32_t requestStart;
+bool readReply(WiFiClientSecure &socket) {
+  ReplyEvents events;
+  uint32_t started = millis(), received = started, painted = 0;
+  bool previewComplete = false;
+  answer = "";
+  scroll = 0;
+  auto append = [&](const char *text) {
+    if (answer.length() + strlen(text) > 12000 || !answer.concat(text)) {
+      events.failed = true;
+      return;
+    }
+  };
+  while (!events.done && !events.failed) {
+    int available = socket.available();
+    if (available <= 0) {
+      if (!socket.connected()) {
+        events.push('\n', append);
+        break;
+      }
+      if (millis() - received > 35000 || millis() - started > 120000)
+        break;
+      delay(3);
+      continue;
+    }
+    uint8_t bytes[384];
+    int n = socket.read(bytes, std::min(available, 384));
+    if (n < 1)
+      break;
+    received = millis();
+    for (int i = 0; i < n; ++i)
+      events.push(bytes[i], append);
+    if (answer.length() && !previewComplete &&
+        (!painted || received - painted >= 180)) {
+      if (!painted)
+        Serial.printf("First text %lu ms\n",
+                      (unsigned long)(millis() - requestStart));
+      frame("GigaChat   /   Пишу...", "Получаю ответ...", cyan);
+      renderText();
+      show();
+      painted = millis();
+      previewComplete = total > 15;
+    }
+  }
+  if (!events.failed && (events.done || events.finished) && answer.length())
+    return true;
+  err =
+      answer.length() ? answer + "\n[Ответ прерван]" : "Нет ответа от GigaChat";
+  return false;
+}
+
+// A single connection per question. Only the worker touches TLS until join().
+struct Session {
   WiFiClientSecure socket;
-  socket.setCACert(roots);
   HTTPClient h;
-  h.useHTTP10(true);
-  h.setTimeout(35000);
-  h.setConnectTimeout(8000);
+  SemaphoreHandle_t ready = nullptr;
+  uint32_t opened = 0;
+  bool init;
+  Session() {
+    socket.setCACert(roots);
+    socket.setHandshakeTimeout(8);
+    init = h.begin(socket,
+                   "https://api.aistudio.giga.chat/v1/audio/transcriptions");
+    h.setTimeout(35000);
+    h.setConnectTimeout(8000);
+  }
+  void start() {
+    ready = xSemaphoreCreateBinary();
+    if (ready &&
+        xTaskCreatePinnedToCore(
+            [](void *ptr) {
+              auto &self = *static_cast<Session *>(ptr);
+              uint32_t t = millis();
+              if (self.socket.connect("api.aistudio.giga.chat", 443, 8000)) {
+                self.opened = millis();
+                self.socket.setTimeout(35);
+              }
+              Serial.printf("TLS warm %lu ms, ok=%d\n",
+                            (unsigned long)(millis() - t), self.opened != 0);
+              xSemaphoreGive(self.ready);
+              vTaskDelete(nullptr);
+            },
+            "voiceTLS", 12288, this, 1, nullptr, 0) != pdPASS) {
+      vSemaphoreDelete(ready);
+      ready = nullptr;
+    }
+  }
+  void join() {
+    if (!ready)
+      return;
+    xSemaphoreTake(ready, portMAX_DELAY);
+    vSemaphoreDelete(ready);
+    ready = nullptr;
+    if (opened && millis() - opened > 12000)
+      socket.stop();
+  }
+  ~Session() {
+    join();
+    h.end();
+    socket.stop();
+  }
+};
+bool api(Session &session, const char *path, JsonDocument &out, String auth,
+         String mime = "", uint8_t *body = nullptr, size_t len = 0,
+         bool stream = false) {
+  uint32_t start = millis();
+  session.join();
+  auto &socket = session.socket;
+  auto &h = session.h;
   err = "Нет Wi-Fi";
   if (!online())
     return false;
   err = "Проверьте время и сеть";
-  if (time(nullptr) < 1700000000 || !h.begin(socket, url))
+  if (!session.init || time(nullptr) < 1700000000 || !h.setURL(path))
     return false;
+  // HTTP/1.1 keeps the STT socket alive; the final SSE request uses close
+  // framing.
+  bool reuse = body && !stream;
+  h.useHTTP10(!reuse);
+  Serial.printf("TLS connected=%d\n", socket.connected());
+  if (stream)
+    h.addHeader("Accept", "text/event-stream");
   if (auth.length())
     h.addHeader("Authorization", auth);
   if (body)
     h.addHeader("Content-Type", mime);
   int code = body ? h.POST(body, len) : h.GET();
+  Serial.printf("HTTP %d, headers %lu ms, upload %u bytes\n", code,
+                (unsigned long)(millis() - start), unsigned(len));
   if (code != 200) {
     err = code < 0 ? "Сеть / TLS " + String(code)
                    : "HTTP " + String(code) + "  Проверьте ключ и модель";
     return false;
+  }
+  if (stream)
+    return readReply(socket);
+  if (reuse) {
+    String response = h.getString();
+    auto result = deserializeJson(out, response);
+    err = result.c_str();
+    return !result;
   }
   auto result = deserializeJson(out, h.getStream());
   err = result.c_str();
@@ -294,15 +432,17 @@ bool api(String url, JsonDocument &out, String auth = "", String mime = "",
 String key() { return p.getString("giga", ""); }
 String auth() { return "Bearer " + key(); }
 String chatModel() { return "GigaChat-4-37B-A4B"; }
-void ask() {
+void ask(Session &session) {
   status("Думаю...", chatModel());
   JsonDocument j;
-  String prompt = "Отвечай кратко на русском, числа цифрами. Задачи решай по "
+  String prompt = "Сначала дай ответ по-русски. Простой вопрос — одна фраза. "
+                  "Числа цифрами. Задачи решай по "
                   "шагам. Без Markdown. Короткие формулы без пробелов, "
                   "используй LaTeX \\frac{a}{b}, \\sqrt{x}, ^2, ^3. Сегодня " +
                   clockText("%d.%m.%Y");
   j["model"] = chatModel();
   j["max_tokens"] = 900;
+  j["stream"] = true;
   auto m = j["messages"].to<JsonArray>();
   auto s = m.add<JsonObject>();
   s["role"] = "system";
@@ -313,13 +453,14 @@ void ask() {
   String body;
   serializeJson(j, body);
   j.clear();
-  if (!api("https://api.aistudio.giga.chat/v1/chat/completions", j, auth(),
-           "application/json", (uint8_t *)body.c_str(), body.length())) {
+  if (!api(session, "/v1/chat/completions", j, auth(), "application/json",
+           (uint8_t *)body.c_str(), body.length(), true)) {
     answer = err;
     go(Read);
     return;
   }
-  answer = j["choices"][0]["message"]["content"].as<String>();
+  Serial.printf("Full reply %lu ms\n",
+                (unsigned long)(millis() - requestStart));
   if (answer.length() && answer != "null")
     save();
   else
@@ -330,12 +471,14 @@ void voice() {
   if (!online())
     return message("B > Wi-Fi. Выберите сеть 2,4 ГГц.");
   if (!key().length())
-    return message(
-        "Подключите USB и запустите setup.py на ПК для настройки API.");
+    return message("Запишите ключ через веб-установщик QweAI по USB.");
   if (time(nullptr) < 1700000000)
     return message(
         "Жду синхронизации часов. Повторите через несколько секунд.");
-  const int block = 800, limit = 900;
+  FastCpu fast;
+  const int block = speech::samples, limit = speech::maxBlocks;
+  static speech::Audio audio;
+  audio.peak = audio.previous = audio.filtered = 0;
   String pre =
       "--qwe55\r\nContent-Disposition: form-data; "
       "name=\"model\"\r\n\r\nSaluteSpeech-Recognition\r\n--"
@@ -349,21 +492,27 @@ void voice() {
     free(buf);
     return message("Ошибка PSRAM / микрофона");
   }
-  memcpy(buf, pre.c_str(), pre.length());
+
   uint8_t *wav = buf + ((pre.length() + 1) & ~1);
   int16_t *pcm = (int16_t *)(wav + 44);
+  Session session;
   int blocks = 0, levels[38] = {};
   while (blocks < limit && M5.BtnA.isPressed()) {
     if (!M5.Mic.record(pcm + blocks * block, block, 16000))
       break;
     blocks++;
+    if (blocks == 5)
+      session.start();
     if (blocks > 1) {
       while (M5.Mic.isRecording() > 1)
         delay(1);
-      int v = 0;
-      for (int i = 0; i < block; i++)
-        v = std::max(v, abs(int(pcm[(blocks - 2) * block + i])));
-      levels[blocks % 38] = std::min(32, 1 + v / 280);
+      const int done = blocks - 2;
+      int v = audio.process(pcm + done * block, done);
+      levels[blocks % 38] = std::min(32, 1 + v / 48);
+      if (blocks % 2) {
+        M5.update();
+        continue;
+      }
       frame("Запись... говорите", "Отпустите A", 0xf986);
       for (int i = 0; i < 38; i++) {
         int h = levels[(blocks + i + 1) % 38];
@@ -377,11 +526,24 @@ void voice() {
   while (M5.Mic.isRecording())
     delay(1);
   M5.Mic.end();
+  requestStart = millis();
+  if (blocks)
+    audio.process(pcm + (blocks - 1) * block, blocks - 1);
   dirty = true;
   if (blocks < 6) {
     free(buf);
     return message("Удерживайте A, пока говорите.");
   }
+  auto range = audio.trim(blocks);
+  if (!range.count) {
+    free(buf);
+    return message("Слишком тихо. Поднесите стик ближе и повторите.");
+  }
+  Serial.printf("Voice %d -> %d ms\n", blocks * 50, range.count * 50);
+  // Place WAV and multipart headers inside discarded leading silence.
+  wav += range.first * block * sizeof(int16_t);
+  blocks = range.count;
+  RadioBurst burst;
   status("Распознаю...", "SaluteSpeech");
   uint32_t size = blocks * block * 2, riff = size + 36;
   memcpy(wav,
@@ -393,9 +555,9 @@ void voice() {
   memcpy(wav + 44 + size, post.c_str(), post.length());
   memcpy(wav - pre.length(), pre.c_str(), pre.length());
   JsonDocument j;
-  bool ok = api("https://api.aistudio.giga.chat/v1/audio/transcriptions", j,
-                auth(), "multipart/form-data; boundary=qwe55",
-                wav - pre.length(), pre.length() + size + 44 + post.length());
+  bool ok = api(session, "/v1/audio/transcriptions", j, auth(),
+                "multipart/form-data; boundary=qwe55", wav - pre.length(),
+                pre.length() + size + 44 + post.length());
   free(buf);
   if (!ok)
     return message(err);
@@ -404,7 +566,7 @@ void voice() {
   if (question == "")
     return message("Речь не распознана");
   j.clear();
-  ask();
+  ask(session);
 }
 enum MenuItem {
   Networks,
@@ -492,7 +654,7 @@ void drawUI() {
     txt(5, 52,
         "Батарея " + String(M5.Power.getBatteryLevel()) + "%   RAM " +
             ESP.getFreeHeap() / 1024 + "K");
-    txt(5, 68, "QweAI 1.4   RU   " + clockText("%H:%M"));
+    txt(5, 68, "QweAI 1.6   RU   " + clockText("%H:%M"));
     txt(5, 85, notice, green);
   } else {
     frame(page == Menu   ? "Настройки"
@@ -613,15 +775,16 @@ void selectItem() {
     p.putInt("zone", zone);
     break;
   case CheckAPI: {
+    FastCpu fast;
+    Session session;
+    RadioBurst burst;
     status("Проверяю API");
     JsonDocument j;
     uint32_t t = millis();
     if (!key().length())
       notice = "Нет ключа / setup.py";
     else
-      notice = api("https://api.aistudio.giga.chat/v1/models", j, auth())
-                   ? "API OK"
-                   : err;
+      notice = api(session, "/v1/models", j, auth()) ? "API OK" : err;
     notice += " " + String(millis() - t) + " ms";
     go(Info);
     break;
@@ -666,11 +829,14 @@ void setup() {
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
+  WiFi.setSleep(WIFI_PS_MIN_MODEM);
   if (ss.length())
     WiFi.begin(ss.c_str(), pw.c_str());
   configTime(0, 0, "pool.ntp.org", "time.google.com");
   go(Home);
+  setCpuFrequencyMhz(80);
   lastActivity = millis();
+  Serial.printf("QweAI 1.6 CPU %u MHz\n", getCpuFrequencyMhz());
   Serial.printf("Provider %s configured=%d\n", provider().c_str(),
                 key().length() > 0);
   Serial.printf("QweAI ready display=%dx%d psram=%u fsReady=%d mic=%d\n",
@@ -757,8 +923,15 @@ void loop() {
   screenMode(idle::target(millis() - lastActivity, dimSeconds, offSeconds));
   if (screenState == idle::Sleeping)
     return;
-  if (dirty || (page == Home &&
-                (homeConnected != online() || millis() - lastDraw >= 5000)))
+  static time_t lastMinute = -1;
+  if (page == Home) {
+    time_t minute = time(nullptr) / 60;
+    if (homeConnected != online() || minute != lastMinute ||
+        millis() - lastDraw >= 30000)
+      dirty = true;
+    lastMinute = minute;
+  }
+  if (dirty)
     drawUI();
   delay(screenState == idle::Dim ? 18 : 10);
 }
