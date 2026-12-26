@@ -2,30 +2,51 @@ const $ = id => document.getElementById(id);
 const flash=$('flash'),save=$('save'),secret=$('secret'),agree=$('agree'),progress=$('progress');
 const supported=!!navigator.serial && window.isSecureContext;
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const version=$('version');
+const hashes={
+  "1.7": "0649ffe816f80fd92753d012556998a8cd6734bbae6879e7da0cb341f323aef6",
+  "1.6": "d76bb7e989c643e677642c94a939884bad98e8e77375467b4c7fa5be5979eefe",
+  "1.5": "aeaff9e9edea18743e0bd7dae407614acc159147993033ede0a3d79f38fb575d",
+  "1.4": "243e746f249680246f31c463d18d257111fc867254bf66726a1077fa595a5a87"
+};
+const file=v=>'./QweAI-'+v+'.bin';
 let busy=false;
+function selectVersion(){
+  const v=version.value;
+  $('download').href=file(v);
+  $('download').textContent='Скачать '+v+' .bin ↗';
+  $('hint').textContent=v==='1.7'?'Сохраняет до четырёх сетей Wi-Fi.':
+    'После отката может потребоваться заново ввести пароль Wi-Fi. Список сетей 1.7 останется на стике.';
+  agree.checked=false;
+  progress.hidden=true;
+  status('Выбрана QweAI '+v+'. Подключите стик по USB.');
+  controls();
+}
 class Notice extends Error {}
 function status(text,error=false){
   $('message').textContent=text;
   $('message').classList.toggle('error',error);
 }
 function controls(){
+  version.disabled=busy;
   flash.disabled=busy||!supported||!agree.checked;
   save.disabled=busy||!supported||!secret.value.trim();
   secret.disabled=agree.disabled=busy||!supported;
 }
-async function image(){
-  const response=await fetch('./QweAI.bin',{cache:'no-store',credentials:'omit'});
+async function image(v){
+  const response=await fetch(file(v),{cache:'no-store',credentials:'omit'});
   if(!response.ok)throw new Notice('Не удалось скачать прошивку. Проверьте подключение к интернету.');
   const bytes=new Uint8Array(await response.arrayBuffer());
   const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));
   const hex=Array.from(digest,x=>x.toString(16).padStart(2,'0')).join('');
-  if(hex!=='d76bb7e989c643e677642c94a939884bad98e8e77375467b4c7fa5be5979eefe')
+  if(hex!==hashes[v])
     throw new Notice('Контрольная сумма прошивки не совпала. Обновите страницу. Запись отменена.');
   return bytes;
 }
 async function install(port){
-  status('Проверяю образ QweAI 1.6…');
-  const bytes=await image();
+  const v=version.value;
+  status('Проверяю образ QweAI '+v+'…');
+  const bytes=await image(v);
   const {Transport,ESPLoader}=await import('./esp.js');
   const transport=new Transport(port);
   const loader=new ESPLoader({transport,baudrate:115200,terminal:{clean(){},write(){},writeLine(){}}});
@@ -51,7 +72,7 @@ async function install(port){
     await loader.after('hard_reset');
     connected=false;
     progress.value=100;
-    status('QweAI 1.6 записана. Дождитесь главного экрана и перейдите к настройке ключа.');
+    status('QweAI '+v+' записана. Дождитесь главного экрана и перейдите к настройке ключа.');
   }finally{
     if(connected)await loader.after('hard_reset').catch(()=>{});
     await transport.disconnect().catch(()=>{});
@@ -119,6 +140,8 @@ for(const h of [6,8,14,9,20,34,52,30,61,83,56,35,48,20,40,67,92,62,34,54,75,38,2
   bar.style.height=h+'%';
   $('wave').append(bar);
 }
+version.onchange=selectVersion;
+selectVersion();
 flash.onclick=()=>run(install);
 save.onclick=()=>run(configure);
 agree.onchange=secret.oninput=controls;

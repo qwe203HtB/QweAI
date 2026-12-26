@@ -2,6 +2,8 @@
 #include "events.h"
 #include "font.h"
 #include "idle.h"
+#include "networks.h"
+SavedNetworks saved;
 #include "roots.h"
 #include <string>
 using W = std::u32string;
@@ -150,6 +152,10 @@ void status(String s, String detail = "") {
   show();
 }
 void go(Page pg) {
+  if ((page == Nets || page == Keys) && pg != Nets && pg != Keys) {
+    WiFi.scanDelete();
+    entry = "";
+  }
   page = pg;
   sel = scroll = 0;
   dirty = true;
@@ -585,15 +591,20 @@ String keys[] = {
     "1234567890!@#$%^&*()-_=+[]{} |", "~`'\",./?\\:;<>!@#$%^&*()[]{}_-+"};
 String actions[] = {"DEL", "ABC", "123", "ESC", "OK"};
 String item(int i) {
-  if (page == Nets)
-    return String(ss == WiFi.SSID(i) ? "* " : "  ") + WiFi.SSID(i);
+  if (page == Nets) {
+    String name = WiFi.SSID(i);
+    return String(online() && WiFi.SSID() == name ? "* "
+                  : saved.find(name.c_str()) >= 0 ? "+ "
+                                                  : "  ") +
+           name;
+  }
   if (page == History) {
     File f = LittleFS.open(path(i));
     return f ? f.readStringUntil('\n') : "";
   }
   switch (i) {
   case Networks:
-    return "Wi-Fi   /   " + ss;
+    return "Сменить Wi-Fi / " + ss;
   case Entries:
     return "История ответов";
   case Brightness:
@@ -615,6 +626,8 @@ String item(int i) {
 int count() { return page == Menu ? items : page == Nets ? netCount : 10; }
 void drawUI() {
   if (page == Home) {
+    if (homeConnected != online())
+      Serial.printf("WiFi connected=%d\n", int(online()));
     homeConnected = online();
     frame(online() ? String("Готов  -  ") + provider() : "Нет сети  /  B Wi-Fi",
           "A речь   B настройки", online() ? green : yellow);
@@ -654,13 +667,15 @@ void drawUI() {
     txt(5, 52,
         "Батарея " + String(M5.Power.getBatteryLevel()) + "%   RAM " +
             ESP.getFreeHeap() / 1024 + "K");
-    txt(5, 68, "QweAI 1.6   RU   " + clockText("%H:%M"));
+    txt(5, 68, "QweAI 1.7   RU   " + clockText("%H:%M"));
     txt(5, 85, notice, green);
   } else {
     frame(page == Menu   ? "Настройки"
-          : page == Nets ? "Сети Wi-Fi"
+          : page == Nets ? "Wi-Fi  + сохранено"
                          : "История",
-          "A выбор B далее PWR выход", yellow);
+          page == Nets ? "A сеть B далее A1с пароль"
+                       : "A выбор B далее PWR выход",
+          yellow);
     int start = sel / 6 * 6;
     for (int i = start; i < count() && i < start + 6; i++) {
       int y = 18 + (i - start) * 16;
@@ -684,23 +699,39 @@ void drawUI() {
 }
 void connectWifi(String name, String pass) {
   status("Подключаюсь...", name);
+  WiFi.setAutoReconnect(false);
   WiFi.disconnect();
-  delay(100);
+  delay(150);
   WiFi.begin(name.c_str(), pass.c_str());
-  for (int i = 0; i < 80 && !online(); i++)
+  for (int i = 0; i < 80; ++i) {
     delay(200);
-  if (online()) {
+    if (!online() || WiFi.SSID() != name)
+      continue;
+    WiFi.setAutoReconnect(true);
+    SavedNetworks next = saved;
+    if (!next.remember(name.c_str(), pass.c_str()) ||
+        p.putBytes("wifiList", &next, sizeof(next)) != sizeof(next)) {
+      message("Сеть подключена, но настройки не сохранены.");
+      return;
+    }
+    saved = next;
     ss = name;
     pw = pass;
-    p.putString("ssid", ss);
-    p.putString("pass", pw);
+    if (p.isKey("pass"))
+      p.remove("pass");
+    if (p.isKey("ssid"))
+      p.remove("ssid");
     go(Home);
-  } else {
-    WiFi.disconnect();
-    if (ss.length())
-      WiFi.begin(ss.c_str(), pw.c_str());
-    message("Подключение не удалось. Возвращаю прежнюю сеть.");
+    return;
   }
+  WiFi.disconnect();
+  delay(150);
+  WiFi.setAutoReconnect(true);
+  if (ss.length())
+    WiFi.begin(ss.c_str(), pw.c_str());
+  message(ss.length() ? "Нет подключения. Возвращаю прежнюю сеть. Для смены "
+                        "пароля удерживайте A в списке сетей."
+                      : "Нет подключения. Проверьте пароль.");
 }
 void selectItem() {
   dirty = true;
@@ -722,8 +753,20 @@ void selectItem() {
   }
   if (page == Nets) {
     network = WiFi.SSID(sel);
-    if (WiFi.encryptionType(sel) == WIFI_AUTH_OPEN)
+    int known = saved.find(network.c_str());
+    bool open = WiFi.encryptionType(sel) == WIFI_AUTH_OPEN;
+    bool edit = M5.BtnA.wasReleaseFor(1000);
+    if (!network.length())
+      return message("Скрытая сеть. Выберите сеть с именем.");
+    if (open && known >= 0 && saved.profiles[known].password[0])
+      return message(
+          "Сеть с таким именем раньше была защищена. Подключение отменено.");
+    if (!edit && online() && WiFi.SSID() == network)
+      go(Home);
+    else if (open)
       connectWifi(network, "");
+    else if (!edit && known >= 0 && saved.profiles[known].password[0])
+      connectWifi(network, saved.profiles[known].password);
     else {
       row = col = layout = 0;
       entry = "";
@@ -822,8 +865,19 @@ void setup() {
   M5.Display.setBrightness(light);
   zone = p.getInt("zone", 3);
   head = p.getInt("head", 0);
-  ss = p.getString("ssid", "");
-  pw = p.getString("pass", "");
+  if (p.getBytesLength("wifiList") == sizeof(saved) &&
+      p.getBytes("wifiList", &saved, sizeof(saved)) == sizeof(saved)) {
+    for (auto &profile : saved.profiles) {
+      profile.name[32] = 0;
+      profile.password[64] = 0;
+    }
+    ss = saved.profiles[0].name;
+    pw = saved.profiles[0].password;
+  } else {
+    ss = p.getString("ssid", "");
+    pw = p.getString("pass", "");
+    saved.remember(ss.c_str(), pw.c_str());
+  }
   status("QweAI", "Запуск...");
   fsReady = LittleFS.begin(true);
   WiFi.persistent(false);
@@ -836,7 +890,7 @@ void setup() {
   go(Home);
   setCpuFrequencyMhz(80);
   lastActivity = millis();
-  Serial.printf("QweAI 1.6 CPU %u MHz\n", getCpuFrequencyMhz());
+  Serial.printf("QweAI 1.7 CPU %u MHz\n", getCpuFrequencyMhz());
   Serial.printf("Provider %s configured=%d\n", provider().c_str(),
                 key().length() > 0);
   Serial.printf("QweAI ready display=%dx%d psram=%u fsReady=%d mic=%d\n",
