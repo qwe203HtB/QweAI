@@ -14,7 +14,20 @@ SavedNetworks saved;
 using W = std::u32string;
 M5Canvas d(&M5.Display);
 Preferences p;
-enum Page { Home, Menu, Nets, Keys, Read, History, Info };
+enum Page {
+  Home,
+  Menu,
+  Nets,
+  Keys,
+  Read,
+  History,
+  Info,
+  Apps,
+  Graph,
+  Stars,
+  Phone,
+  Upgrade
+};
 Page page = Home;
 int sel, row, col, layout, scroll, total, zone, light, head, netCount;
 bool fsReady, dirty = true;
@@ -80,8 +93,21 @@ void screenMode(idle::State mode) {
   }
   screenState = mode;
 }
-const int bg = 0x0882, panel = 0x10e4, white = 0xe75f, yellow = 0xff46,
-          cyan = 0x3e9b, green = 0x66af, gray = 0x8492;
+int bg, panel, white = 0xFFFF, yellow, cyan, green = 0x66af, gray = 0x9515;
+uint8_t theme = 0;
+bool gestures = true, animate = false, calibrated = false;
+const char *themes[] = {"Лагуна", "Закат", "Сирень"};
+M5Canvas previousFrame(&M5.Display);
+bool haveFrame = false;
+void applyTheme() {
+  const int colors[][4] = {{0x0043, 0x0927, 0xff09, 0x4f59},
+                           {0x1805, 0x3909, 0xfed0, 0xfb6e},
+                           {0x1085, 0x21ad, 0x67ba, 0xc49f}};
+  bg = colors[theme][0];
+  panel = colors[theme][1];
+  yellow = colors[theme][2];
+  cyan = colors[theme][3];
+}
 W decode(const String &s) {
   W r;
   unsigned v = 0;
@@ -169,6 +195,13 @@ void frame(String title, String foot, int color = cyan) {
   txt(201, 121, "QweAI", gray);
 }
 void show() {
+  if (animate && haveFrame) {
+    for (int offset : {132, 62, 23, 5}) {
+      previousFrame.pushSprite(offset - 240, 0);
+      d.pushSprite(offset, 0);
+    }
+  }
+  animate = false;
   d.pushSprite(0, 0);
   lastDraw = millis();
   dirty = false;
@@ -187,11 +220,20 @@ void go(Page pg) {
     WiFi.scanDelete();
     entry = "";
   }
+  if (page != pg && haveFrame && page != Phone && pg != Phone) {
+    d.pushSprite(&previousFrame, 0, 0);
+    animate = true;
+  }
+  calibrated = false;
   page = pg;
   sel = scroll = 0;
   dirty = true;
 }
+bool eligible = false;
+int favoriteSlot = -1;
 void message(String s) {
+  eligible = false;
+  favoriteSlot = -1;
   canFollow = false;
   question = "QweAI";
   answer = s;
@@ -210,6 +252,10 @@ void save() {
   head = (head + 1) % 10;
   p.putInt("head", head);
 }
+#include "dashboard.h"
+#include "ota.h"
+#include "phone.h"
+#include "studio.h"
 void renderText() {
   d.fillRoundRect(3, 17, 234, 30, 4, panel);
   d.fillRect(3, 19, 2, 26, yellow);
@@ -422,6 +468,14 @@ String auth() { return "Bearer " + key(); }
 String chatModel() { return "GigaChat-4-37B-A4B"; }
 void ask(Session &session) {
   canFollow = false;
+  eligible = false;
+  favoriteSlot = -1;
+  bool wantGraph =
+      !language &&
+      (question.indexOf("график") >= 0 || question.indexOf("График") >= 0) &&
+      (question.indexOf("остро") >= 0 || question.indexOf("арису") >= 0 ||
+       question.startsWith("График") || question.startsWith("график") ||
+       question.indexOf("окажи") >= 0);
   status(language ? "Перевожу..." : "Думаю...", modeName());
   JsonDocument j;
   const char *rules[] = {
@@ -443,6 +497,11 @@ void ask(Session &session) {
              "LaTeX: \\frac{a}{b}, \\sqrt{x}, x^{n}, a_{1}. Сегодня " +
              clockText("%d.%m.%Y");
   }
+  if (wantGraph)
+    prompt = "Верни только одно математическое выражение функции от x для "
+             "графика. Латиница, не более 80 символов. Допустимы числа с "
+             "точкой, x, pi, + - * / ^, скобки и функции sin cos tan sqrt abs "
+             "ln exp. Пример x^2-4. Без LaTeX, без y=, без пояснений.";
   j["model"] = chatModel();
   const int limits[] = {900, 220, 1400, 160};
   j["max_tokens"] = language ? 900 : limits[styleId];
@@ -451,7 +510,7 @@ void ask(Session &session) {
   auto s = m.add<JsonObject>();
   s["role"] = "system";
   s["content"] = prompt;
-  if (useContext && !language)
+  if (useContext && !language && !wantGraph)
     for (int i = 0; i < dialog.count; ++i) {
       auto prev = m.add<JsonObject>();
       prev["role"] = "user";
@@ -476,7 +535,17 @@ void ask(Session &session) {
   }
   Serial.printf("Full reply %lu ms\n",
                 (unsigned long)(millis() - requestStart));
+  if (wantGraph) {
+    if (!setCurve(answer))
+      return message("Не удалось разобрать функцию. Пример: построй график икс "
+                     "в квадрате минус четыре.");
+    answer = "y=" + expression;
+    save();
+    go(Graph);
+    return;
+  }
   if (answer.length() && answer != "null") {
+    eligible = true;
     canFollow = useContext && !language;
     save();
   } else
@@ -599,6 +668,8 @@ enum MenuItem {
   AnswerStyle,
   Translate,
   ContextMode,
+  ThemePick,
+  Motion,
   Brightness,
   DimDelay,
   SleepDelay,
@@ -622,6 +693,10 @@ String item(int i) {
                                                   : "  ") +
            name;
   }
+  if (page == Stars) {
+    File f = LittleFS.open(favoritePath(slots[i]));
+    return f ? f.readStringUntil('\n') : "";
+  }
   if (page == History) {
     File f = LittleFS.open(path(i));
     return f ? f.readStringUntil('\n') : "";
@@ -639,6 +714,10 @@ String item(int i) {
     return String("Диалог / ") + (useContext ? "Вкл" : "Выкл");
   case Entries:
     return "История ответов";
+  case ThemePick:
+    return String("Тема / ") + themes[theme];
+  case Motion:
+    return String("Жесты / ") + (gestures ? "Вкл" : "Выкл");
   case Brightness:
     return "Яркость   " + String(light);
   case DimDelay:
@@ -659,24 +738,30 @@ String item(int i) {
     return "Назад";
   }
 }
-int count() { return page == Menu ? items : page == Nets ? netCount : 10; }
+int count() {
+  return page == Apps    ? 6
+         : page == Stars ? stars
+         : page == Menu  ? items
+         : page == Nets  ? netCount
+                         : 10;
+}
 void drawUI() {
   if (page == Home) {
     if (homeConnected != online())
       Serial.printf("WiFi connected=%d\n", int(online()));
     homeConnected = online();
-    frame(online() ? String("Готов  -  ") + provider() : "Нет сети  /  B Wi-Fi",
-          "A речь   B настройки", online() ? green : yellow);
-    txt(5, 20, "QweAI", yellow, 5, bg, 2);
-    txt(84, 26, clockText("%d.%m"), yellow);
-    txt(165, 20, clockText("%H:%M"), white, 5, bg, 2);
-    txt(5, 54, String("A речь / ") + modeName(), yellow);
-    txt(5, 74, "B меню    PWR история", white);
-    txt(5, 96,
-        online()      ? "Сеть: " + WiFi.SSID()
-        : ss.length() ? "Подключение: " + ss
-                      : "B > Wi-Fi > выбери сеть",
-        cyan);
+    dashboard();
+  } else if (page == Apps) {
+    drawApps();
+  } else if (page == Phone) {
+    drawPhone();
+  } else if (page == Graph) {
+    drawGraph();
+  } else if (page == Upgrade) {
+    frame("Обновление", "A установить PWR отмена");
+    txt(8, 30, "QweAI 2.0  >  " + otaVersion, cyan);
+    txt(8, 54, String(imageSize / 1024) + " КБ", white);
+    txt(8, 80, "Подключите питание", yellow);
   } else if (page == Keys) {
     frame("Пароль Wi-Fi", "A ввод  B >  PWR вниз");
     txt(5, 16, network, cyan);
@@ -697,7 +782,10 @@ void drawUI() {
     frame(canFollow  ? "A уточнить / Диалог"
           : language ? "A перевод"
                      : "A новый вопрос",
-          "B листать  B 1с домой", green);
+          eligible ? (favoriteSlot >= 0 ? "B листать  B1с убрать"
+                                        : "B листать  B1с в избранное")
+                   : "B листать  PWR дом",
+          green);
     renderText();
   } else if (page == Info) {
     frame("Проверка связи", "A повтор   PWR выход");
@@ -706,12 +794,13 @@ void drawUI() {
     txt(5, 52,
         "Батарея " + String(M5.Power.getBatteryLevel()) + "%   RAM " +
             ESP.getFreeHeap() / 1024 + "K");
-    txt(5, 68, "QweAI 1.9   RU   " + clockText("%H:%M"));
+    txt(5, 68, "QweAI 2.0   RU   " + clockText("%H:%M"));
     txt(5, 85, notice, green);
   } else {
-    frame(page == Menu   ? "Настройки"
-          : page == Nets ? "Wi-Fi  + сохранено"
-                         : "История",
+    frame(page == Menu    ? "Настройки"
+          : page == Stars ? "Избранное"
+          : page == Nets  ? "Wi-Fi  + сохранено"
+                          : "История",
           page == Menu && sel == DeepDelay ? "A время  B далее  Будить A"
           : page == Nets                   ? "A сеть B далее A1с пароль"
                                            : "A выбор B далее PWR выход",
@@ -858,8 +947,40 @@ void selectItem() {
     }
     return;
   }
-  if (page == History) {
-    File f = LittleFS.open(path(sel));
+  if (page == Upgrade) {
+    installUpdate();
+    return;
+  }
+  if (page == Apps) {
+    switch (sel) {
+    case 0:
+      go(Menu);
+      sel = Networks;
+      break;
+    case 1:
+      go(Menu);
+      return;
+    case 2:
+      go(Graph);
+      return;
+    case 3:
+      starList();
+      if (stars)
+        go(Stars);
+      else
+        message("Пока пусто. На экране ответа удерживайте B одну секунду.");
+      return;
+    case 4:
+      openPhone();
+      return;
+    case 5:
+      checkUpdate();
+      return;
+    }
+  }
+  if (page == History || page == Stars) {
+    File f =
+        LittleFS.open(page == Stars ? favoritePath(slots[sel]) : path(sel));
     if (f) {
       question = f.readStringUntil('\n');
       question.trim();
@@ -869,6 +990,13 @@ void selectItem() {
       dialog.pending = question.c_str();
       canFollow = useContext && !language;
       answer = f.readString();
+      if (answer.startsWith("y=") && question.indexOf("рафик") >= 0 &&
+          setCurve(answer)) {
+        go(Graph);
+        return;
+      }
+      eligible = true;
+      favoriteSlot = page == Stars ? slots[sel] : -1;
       go(Read);
     }
     return;
@@ -934,6 +1062,15 @@ void selectItem() {
     break;
   case Entries:
     go(History);
+    break;
+  case ThemePick:
+    theme = (theme + 1) % 3;
+    applyTheme();
+    p.putUChar("theme", theme);
+    break;
+  case Motion:
+    gestures = !gestures;
+    p.putBool("gestures", gestures);
     break;
   case Brightness:
     light = light >= 240 ? 40 : light + 40;
@@ -1007,6 +1144,43 @@ void deepSleep() {
   rtc_gpio_hold_en(GPIO_NUM_4);
   esp_deep_sleep_start();
 }
+// Render only the three public showcase pages, never stored answers or QR
+// credentials.
+std::atomic<bool> sendingFrames{false};
+void previewPages() {
+  if (page != Home || expression != "x^2-4" || !d.getBuffer())
+    return;
+  sendingFrames = true;
+  int oldSel = sel;
+  sel = 2;
+  for (int id = 0; id < 3; ++id) {
+    if (id == 0)
+      dashboard();
+    if (id == 1)
+      drawApps();
+    if (id == 2)
+      drawGraph();
+    Serial.printf("FRAME %d\n", id);
+    uint8_t scan[480];
+    for (int y = 0; y < 135; ++y) {
+      for (int x = 0; x < 240; ++x) {
+        uint16_t rgb = d.readPixel(x, y);
+        scan[2 * x] = rgb >> 8;
+        scan[2 * x + 1] = rgb;
+      }
+      Serial.write(scan, sizeof(scan));
+    }
+  }
+  sendingFrames = false;
+  sel = oldSel;
+  dirty = true;
+}
+void syncClock(time_t timestamp) {
+  tm utc;
+  gmtime_r(&timestamp, &utc);
+  if (M5.Rtc.isEnabled())
+    M5.Rtc.setDateTime(&utc);
+}
 void setup() {
   pinMode(4, OUTPUT);
   digitalWrite(4, HIGH);
@@ -1024,6 +1198,13 @@ void setup() {
   d.setPsram(true);
   d.createSprite(240, 135);
   p.begin("qweai", false);
+  previousFrame.setPsram(true);
+  haveFrame = previousFrame.createSprite(240, 135) != nullptr;
+  theme = p.getUChar("theme", 0) % 3;
+  applyTheme();
+  gestures = p.getBool("gestures", true);
+  setCurve(examples[0]);
+  setupPanel();
   styleId = p.getUChar("style", 0) % 4;
   language = p.getUChar("lang", 0) % 6;
   useContext = p.getBool("context", true);
@@ -1054,13 +1235,16 @@ void setup() {
     saved.remember(ss.c_str(), pw.c_str());
   }
   status("QweAI", "Запуск...");
-  fsReady = LittleFS.begin(true);
+  fsReady = LittleFS.begin(false);
+  if (!fsReady && !p.isKey("head"))
+    fsReady = LittleFS.begin(true);
   WiFi.onEvent(
       [](WiFiEvent_t, WiFiEventInfo_t info) {
         missingAP =
             info.wifi_sta_disconnected.reason == WIFI_REASON_NO_AP_FOUND;
-        Serial.printf("WiFi disconnect reason %u\n",
-                      unsigned(info.wifi_sta_disconnected.reason));
+        if (!sendingFrames)
+          Serial.printf("WiFi disconnect reason %u\n",
+                        unsigned(info.wifi_sta_disconnected.reason));
       },
       ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   WiFi.persistent(false);
@@ -1077,11 +1261,18 @@ void setup() {
   retry.start(last, millis());
   if (ss.length())
     joinSaved();
+  if (M5.Rtc.isEnabled()) {
+    auto now = M5.Rtc.getDateTime();
+    if (now.isValid() && now.date.year >= 2024 && now.date.year < 2038)
+      M5.Rtc.setSystemTimeFromRtc();
+  }
   configTime(0, 0, "pool.ntp.org", "time.google.com");
   go(Home);
   setCpuFrequencyMhz(80);
   lastActivity = millis();
-  Serial.printf("QweAI 1.9 CPU %u MHz\n", getCpuFrequencyMhz());
+  Serial.printf("QweAI IMU=%d frame=%d ota=%d\n", M5.Imu.isEnabled(), haveFrame,
+                esp_ota_get_next_update_partition(nullptr) != nullptr);
+  Serial.printf("QweAI 2.0 CPU %u MHz\n", getCpuFrequencyMhz());
   Serial.printf("Provider %s configured=%d\n", provider().c_str(),
                 key().length() > 0);
   Serial.printf("QweAI ready display=%dx%d psram=%u fsReady=%d mic=%d\n",
@@ -1090,10 +1281,30 @@ void setup() {
 }
 void loop() {
   M5.update();
+  static uint32_t clockSaved = 0;
+  if (online() && time(nullptr) > 1700000000 &&
+      (!clockSaved || millis() - clockSaved > 3600000)) {
+    syncClock(time(nullptr));
+    clockSaved = millis();
+  }
   if (Serial.available()) {
     String line = Serial.readStringUntil('\n');
     JsonDocument j;
-    if (!deserializeJson(j, line) && j["qwe"] == 1) {
+    if (deserializeJson(j, line))
+      return;
+    if (j["qwe"] == 2 && page == Home) {
+      time_t utc = j["utc"] | 0L;
+      if (utc > 1700000000 && time(nullptr) < 1700000000) {
+        timeval tv = {utc, 0};
+        settimeofday(&tv, nullptr);
+        syncClock(utc);
+        dirty = true;
+      }
+      if (j["preview"] == true)
+        previewPages();
+      return;
+    }
+    if (j["qwe"] == 1) {
       if (j["giga"].is<const char *>()) {
         String secret = j["giga"].as<String>();
         if (!secret.length() || !p.putString("giga", secret) ||
@@ -1114,6 +1325,18 @@ void loop() {
   bool input = held || a || b || M5.BtnPWR.wasReleased();
   if (input)
     lastActivity = millis();
+  if (page == Phone) {
+    web.handleClient();
+    if (back || (a && graphSent) || millis() - lastActivity > 300000) {
+      closePhone();
+      go(a && graphSent ? Graph : Home);
+      lastActivity = millis();
+    }
+    if (dirty)
+      drawUI();
+    delay(5);
+    return;
+  }
   if (!input && deepMinutes &&
       millis() - lastActivity >= deepMinutes * 60000UL) {
     deepSleep();
@@ -1138,6 +1361,8 @@ void loop() {
     screenMode(idle::Bright);
   if (b || a || back)
     dirty = true;
+  if (!input)
+    movement();
   if (b && M5.BtnB.wasReleaseFor(3000)) {
     screenMode(idle::Sleeping);
     return;
@@ -1149,14 +1374,29 @@ void loop() {
       go(History);
     else
       go(Home);
+  } else if (page == Graph) {
+    if (a && M5.BtnA.wasReleaseFor(1000)) {
+      toggleStar("График " + expression, "y=" + expression);
+    } else if (a) {
+      sampleIndex = (sampleIndex + 1) % 7;
+      setCurve(examples[sampleIndex]);
+    }
+    if (b && M5.BtnB.wasReleaseFor(1000)) {
+      resetView();
+      calibrated = false;
+    } else if (b)
+      zoomIndex = (zoomIndex + 1) % 4;
   } else if (page == Home || page == Read) {
     if (M5.BtnA.wasPressed())
       voice();
-    else if (b && M5.BtnB.wasReleaseFor(1000))
-      go(Home);
-    else if (b) {
+    else if (b && M5.BtnB.wasReleaseFor(1000)) {
+      if (page == Read && eligible)
+        toggleStar(question, answer);
+      else
+        go(Home);
+    } else if (b) {
       if (page == Home)
-        go(Menu);
+        go(Apps);
       else
         scroll = scroll >= total ? 0 : std::min(total, scroll + 56);
     }
