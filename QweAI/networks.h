@@ -1,5 +1,6 @@
 #pragma once
 #include <cstring>
+#include <stdint.h>
 
 // First entry is the startup network. Store the entire list in one NVS write.
 struct SavedNetworks {
@@ -25,5 +26,44 @@ struct SavedNetworks {
       profiles[i] = profiles[i - 1];
     profiles[0] = next;
     return true;
+  }
+};
+
+// A missing AP should not block the UI. Pause after a full unsuccessful round.
+struct RetryPlan {
+  int index = 0, tried = 0;
+  bool waiting = false, linked = false;
+  uint32_t since = 0;
+  void start(int i, uint32_t now) {
+    index = i;
+    since = now;
+    waiting = linked = false;
+  }
+  bool tick(uint32_t now, int count, bool connected, bool missing) {
+    if (!count)
+      return false;
+    if (connected) {
+      tried = 0;
+      waiting = false;
+      linked = true;
+      return false;
+    }
+    if (linked) {
+      start(index, now);
+      return true;
+    }
+    uint32_t age = now - since;
+    if (waiting) {
+      if (age < 20000)
+        return false;
+      tried = 0;
+      start(index, now);
+      return true;
+    }
+    if (age < (missing ? 3200u : 8000u))
+      return false;
+    start((index + 1) % count, now);
+    waiting = ++tried >= count;
+    return !waiting;
   }
 };

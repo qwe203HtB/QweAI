@@ -3,6 +3,9 @@
 #include "font.h"
 #include "idle.h"
 #include "networks.h"
+#include <atomic>
+#include <driver/rtc_io.h>
+#include <esp_sleep.h>
 SavedNetworks saved;
 #include "roots.h"
 #include <string>
@@ -17,6 +20,12 @@ String ss, pw, network, entry, question, answer, notice;
 uint32_t lastDraw, lastActivity;
 uint16_t dimSeconds, offSeconds;
 idle::State screenState = idle::Bright;
+RetryPlan retry;
+std::atomic<bool> missingAP{false};
+uint16_t deepMinutes;
+bool autoStop;
+int battery = -1;
+uint32_t batteryAt;
 bool waitRelease = false, homeConnected = false;
 
 // Only switch at safe boundaries, never while I2S or TLS is active.
@@ -125,14 +134,21 @@ String provider() { return "GigaChat"; }
 void frame(String title, String foot, int color = cyan) {
   d.fillScreen(bg);
   d.fillCircle(7, 7, 3, color);
-  txt(15, 1, title, white, 24);
+  txt(15, 1, title, white, 21);
   int r = online() ? constrain((WiFi.RSSI() + 100) / 10, 1, 4) : 0;
   for (int i = 0; i < 4; i++)
-    d.fillRect(190 + i * 4, 11 - i * 2, 3, 2 + i * 2, i < r ? white : gray);
-  d.drawRect(212, 3, 21, 10, white);
-  d.fillRect(233, 6, 2, 4, white);
-  d.fillRect(214, 5, constrain(M5.Power.getBatteryLevel(), 0, 100) * 17 / 100,
-             6, white);
+    d.fillRect(165 + i * 4, 11 - i * 2, 3, 2 + i * 2, i < r ? white : gray);
+  if (battery < 0 || millis() - batteryAt >= 15000) {
+    battery = constrain(int(M5.Power.getBatteryLevel()), 0, 100);
+    batteryAt = millis();
+  }
+  int tint = battery <= 15 ? 0xf986 : white;
+  String pct = String(battery) + "%";
+  txt(213 - int(pct.length()) * 7, 1, pct, tint);
+  d.drawRect(216, 3, 17, 10, tint);
+  d.fillRect(233, 6, 2, 4, tint);
+  if (battery)
+    d.fillRect(218, 5, (battery * 13 + 99) / 100, 6, tint);
   d.drawFastHLine(0, 119, 240, panel);
   txt(4, 121, foot, white, 27);
   txt(201, 121, "QweAI", gray);
@@ -484,7 +500,7 @@ void voice() {
   FastCpu fast;
   const int block = speech::samples, limit = speech::maxBlocks;
   static speech::Audio audio;
-  audio.peak = audio.previous = audio.filtered = 0;
+  audio.reset();
   String pre =
       "--qwe55\r\nContent-Disposition: form-data; "
       "name=\"model\"\r\n\r\nSaluteSpeech-Recognition\r\n--"
@@ -514,12 +530,17 @@ void voice() {
         delay(1);
       const int done = blocks - 2;
       int v = audio.process(pcm + done * block, done);
+      if (autoStop && audio.finished()) {
+        Serial.println("Voice auto stop");
+        break;
+      }
       levels[blocks % 38] = std::min(32, 1 + v / 48);
       if (blocks % 2) {
         M5.update();
         continue;
       }
-      frame("Запись... говорите", "Отпустите A", 0xf986);
+      frame("Запись... говорите",
+            autoStop ? "A отпустить / пауза 1,5с" : "Отпустите A", 0xf986);
       for (int i = 0; i < 38; i++) {
         int h = levels[(blocks + i + 1) % 38];
         d.fillRect(7 + i * 6, 59 - h, 4, h * 2, cyan);
@@ -580,6 +601,8 @@ enum MenuItem {
   Brightness,
   DimDelay,
   SleepDelay,
+  DeepDelay,
+  VoiceStop,
   TimeZone,
   CheckAPI,
   EraseHistory,
@@ -613,6 +636,10 @@ String item(int i) {
     return "Затемнение   " + durationLabel(dimSeconds);
   case SleepDelay:
     return "Экран гаснет   " + durationLabel(offSeconds);
+  case DeepDelay:
+    return "Глубокий сон  " + durationLabel(deepMinutes * 60);
+  case VoiceStop:
+    return String("Автостоп речи  ") + (autoStop ? "1,5 с" : "выкл");
   case TimeZone:
     return "Часовой пояс   UTC " + String(zone);
   case CheckAPI:
@@ -667,14 +694,15 @@ void drawUI() {
     txt(5, 52,
         "Батарея " + String(M5.Power.getBatteryLevel()) + "%   RAM " +
             ESP.getFreeHeap() / 1024 + "K");
-    txt(5, 68, "QweAI 1.7   RU   " + clockText("%H:%M"));
+    txt(5, 68, "QweAI 1.8   RU   " + clockText("%H:%M"));
     txt(5, 85, notice, green);
   } else {
     frame(page == Menu   ? "Настройки"
           : page == Nets ? "Wi-Fi  + сохранено"
                          : "История",
-          page == Nets ? "A сеть B далее A1с пароль"
-                       : "A выбор B далее PWR выход",
+          page == Menu && sel == DeepDelay ? "A время  B далее  Будить A"
+          : page == Nets                   ? "A сеть B далее A1с пароль"
+                                           : "A выбор B далее PWR выход",
           yellow);
     int start = sel / 6 * 6;
     for (int i = start; i < count() && i < start + 6; i++) {
@@ -697,7 +725,49 @@ void drawUI() {
   }
   show();
 }
+void joinSaved() {
+  missingAP = false;
+  const auto &profile = saved.profiles[retry.index];
+  ss = profile.name;
+  pw = profile.password;
+  int channel = p.getUChar("channel", 0);
+  if (p.getUChar("lastNet", 0) != retry.index || channel > 13)
+    channel = 0;
+  Serial.printf("WiFi attempt %d channel %d\n", retry.index + 1, channel);
+  WiFi.begin(ss.c_str(), pw.c_str(), channel);
+  if (page == Home)
+    dirty = true;
+}
+void maintainWifi() {
+  if (page == Nets || page == Keys)
+    return;
+  int count = 0;
+  while (count < 4 && saved.profiles[count].name[0])
+    ++count;
+  bool connected = online();
+  if (connected && !retry.linked) {
+    int active = saved.find(WiFi.SSID().c_str());
+    if (active >= 0) {
+      retry.index = active;
+      ss = saved.profiles[active].name;
+      pw = saved.profiles[active].password;
+      if (p.getUChar("lastNet", 255) != active)
+        p.putUChar("lastNet", active);
+      int ch = WiFi.channel();
+      if (p.getUChar("channel", 0) != ch)
+        p.putUChar("channel", ch);
+    }
+    Serial.printf("WiFi ready %lu ms\n",
+                  (unsigned long)(millis() - retry.since));
+  }
+  if (retry.tick(millis(), count, connected,
+                 missingAP.load() && WiFi.status() == WL_NO_SSID_AVAIL)) {
+    WiFi.disconnect();
+    joinSaved();
+  }
+}
 void connectWifi(String name, String pass) {
+  missingAP = false;
   status("Подключаюсь...", name);
   WiFi.setAutoReconnect(false);
   WiFi.disconnect();
@@ -707,7 +777,8 @@ void connectWifi(String name, String pass) {
     delay(200);
     if (!online() || WiFi.SSID() != name)
       continue;
-    WiFi.setAutoReconnect(true);
+    retry.start(0, millis());
+    retry.tried = 0;
     SavedNetworks next = saved;
     if (!next.remember(name.c_str(), pass.c_str()) ||
         p.putBytes("wifiList", &next, sizeof(next)) != sizeof(next)) {
@@ -726,9 +797,10 @@ void connectWifi(String name, String pass) {
   }
   WiFi.disconnect();
   delay(150);
-  WiFi.setAutoReconnect(true);
+  retry.start(retry.index, millis());
+  retry.tried = 0;
   if (ss.length())
-    WiFi.begin(ss.c_str(), pw.c_str());
+    joinSaved();
   message(ss.length() ? "Нет подключения. Возвращаю прежнюю сеть. Для смены "
                         "пароля удерживайте A в списке сетей."
                       : "Нет подключения. Проверьте пароль.");
@@ -813,6 +885,17 @@ void selectItem() {
     offSeconds = idle::next(offSeconds, dimSeconds, false);
     p.putUShort("offSec", offSeconds);
     break;
+  case DeepDelay:
+    deepMinutes = deepMinutes == 0    ? 5
+                  : deepMinutes == 5  ? 15
+                  : deepMinutes == 15 ? 30
+                                      : 0;
+    p.putUShort("deepMin", deepMinutes);
+    break;
+  case VoiceStop:
+    autoStop = !autoStop;
+    p.putBool("autoStop", autoStop);
+    break;
   case TimeZone:
     zone = zone >= 14 ? -12 : zone + 1;
     p.putInt("zone", zone);
@@ -843,9 +926,32 @@ void selectItem() {
     go(Home);
   }
 }
+void deepSleep() {
+  if (esp_sleep_enable_ext0_wakeup(GPIO_NUM_37, 0) != ESP_OK) {
+    lastActivity = millis();
+    return;
+  }
+  Serial.println("Deep sleep, wake A");
+  Serial.flush();
+  M5.Display.setBrightness(0);
+  M5.Display.sleep();
+  WiFi.mode(WIFI_OFF);
+  // Keep the Plus2 battery latch high while the ESP32 sleeps.
+  rtc_gpio_init(GPIO_NUM_4);
+  rtc_gpio_set_level(GPIO_NUM_4, 1);
+  rtc_gpio_set_direction(GPIO_NUM_4, RTC_GPIO_MODE_OUTPUT_ONLY);
+  rtc_gpio_hold_en(GPIO_NUM_4);
+  esp_deep_sleep_start();
+}
 void setup() {
   pinMode(4, OUTPUT);
   digitalWrite(4, HIGH);
+  rtc_gpio_hold_dis(GPIO_NUM_4);
+  rtc_gpio_deinit(GPIO_NUM_4);
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) {
+    rtc_gpio_deinit(GPIO_NUM_37);
+    waitRelease = true;
+  }
   auto cfg = M5.config();
   cfg.internal_spk = false;
   M5.begin(cfg);
@@ -854,6 +960,8 @@ void setup() {
   d.setPsram(true);
   d.createSprite(240, 135);
   p.begin("qweai", false);
+  autoStop = p.getBool("autoStop", true);
+  deepMinutes = p.getUShort("deepMin", 0);
   dimSeconds = p.getUShort("dimSec", 15);
   offSeconds = p.getUShort("offSec", 45);
   if (!idle::valid(dimSeconds) || !idle::valid(offSeconds) ||
@@ -880,17 +988,33 @@ void setup() {
   }
   status("QweAI", "Запуск...");
   fsReady = LittleFS.begin(true);
+  WiFi.onEvent(
+      [](WiFiEvent_t, WiFiEventInfo_t info) {
+        missingAP =
+            info.wifi_sta_disconnected.reason == WIFI_REASON_NO_AP_FOUND;
+        Serial.printf("WiFi disconnect reason %u\n",
+                      unsigned(info.wifi_sta_disconnected.reason));
+      },
+      ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(true);
+  WiFi.setAutoReconnect(false);
   WiFi.setSleep(WIFI_PS_MIN_MODEM);
+  unsigned known = 0;
+  for (const auto &profile : saved.profiles)
+    known += profile.name[0] != 0;
+  Serial.printf("WiFi profiles %u\n", known);
+  int last = p.getUChar("lastNet", 0);
+  if (last >= 4 || !saved.profiles[last].name[0])
+    last = 0;
+  retry.start(last, millis());
   if (ss.length())
-    WiFi.begin(ss.c_str(), pw.c_str());
+    joinSaved();
   configTime(0, 0, "pool.ntp.org", "time.google.com");
   go(Home);
   setCpuFrequencyMhz(80);
   lastActivity = millis();
-  Serial.printf("QweAI 1.7 CPU %u MHz\n", getCpuFrequencyMhz());
+  Serial.printf("QweAI 1.8 CPU %u MHz\n", getCpuFrequencyMhz());
   Serial.printf("Provider %s configured=%d\n", provider().c_str(),
                 key().length() > 0);
   Serial.printf("QweAI ready display=%dx%d psram=%u fsReady=%d mic=%d\n",
@@ -923,6 +1047,12 @@ void loop() {
   bool input = held || a || b || M5.BtnPWR.wasReleased();
   if (input)
     lastActivity = millis();
+  if (!input && deepMinutes &&
+      millis() - lastActivity >= deepMinutes * 60000UL) {
+    deepSleep();
+    return;
+  }
+  maintainWifi();
   if (screenState == idle::Sleeping) {
     if (!input) {
       delay(25);

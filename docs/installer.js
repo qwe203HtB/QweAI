@@ -4,6 +4,7 @@ const supported=!!navigator.serial && window.isSecureContext;
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const version=$('version');
 const hashes={
+  "1.8": "d7d63b0b1b25b12c0aa8ad1a5bb6735fbca12d6b55653d68d73af020ba949d86",
   "1.7": "0649ffe816f80fd92753d012556998a8cd6734bbae6879e7da0cb341f323aef6",
   "1.6": "d76bb7e989c643e677642c94a939884bad98e8e77375467b4c7fa5be5979eefe",
   "1.5": "aeaff9e9edea18743e0bd7dae407614acc159147993033ede0a3d79f38fb575d",
@@ -15,8 +16,9 @@ function selectVersion(){
   const v=version.value;
   $('download').href=file(v);
   $('download').textContent='Скачать '+v+' .bin ↗';
-  $('hint').textContent=v==='1.7'?'Сохраняет до четырёх сетей Wi-Fi.':
-    'После отката может потребоваться заново ввести пароль Wi-Fi. Список сетей 1.7 останется на стике.';
+  $('hint').textContent=v==='1.8'?'Автовыбор Wi-Fi, автостоп речи и глубокий сон.':
+    v==='1.7'?'Сохраняет до четырёх сетей Wi-Fi.':
+    'После отката может потребоваться заново ввести пароль Wi-Fi. Список сетей версий 1.7 и 1.8 останется на стике.';
   agree.checked=false;
   progress.hidden=true;
   status('Выбрана QweAI '+v+'. Подключите стик по USB.');
